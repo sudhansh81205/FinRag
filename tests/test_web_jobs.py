@@ -1,11 +1,15 @@
 """R6/R13 transport: isolation, queue bounds, restart and expired capability failures."""
 import json
+import os
 import sqlite3
 import threading
+
+import pytest
 
 from src.web_jobs import AnswerJobs
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX file permission assertions require POSIX')
 def test_single_worker_capacity_and_private_question_results(tmp_path):
     entered, release = threading.Event(), threading.Event()
     calls = []
@@ -40,6 +44,7 @@ def test_single_worker_capacity_and_private_question_results(tmp_path):
         assert db.execute("SELECT count(*) FROM jobs WHERE payload IS NOT NULL").fetchone()[0] == 0
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='The Windows launcher uses an in-memory job store')
 def test_restart_never_replays_interrupted_jobs_and_expiry_hides_outputs(tmp_path):
     now = [1000.0]
     path = tmp_path / "jobs.sqlite3"
@@ -70,3 +75,23 @@ def test_provider_exception_does_not_leak_details(tmp_path):
     result = jobs.poll(job["job_id"])
     assert result["result"]["status"] == "service_error"
     assert "private-provider" not in json.dumps(result)
+
+
+def test_in_memory_jobs_share_state_with_worker_and_disappear_on_restart():
+    def answer(payload):
+        return {"status": "ok", "answer": payload["question"]}
+
+    jobs = AnswerJobs(":memory:", answer)
+    try:
+        job_id = jobs.submit({"question": "A test question"})["job_id"]
+        jobs.pool.submit(lambda: None).result(timeout=5)
+        result = jobs.poll(job_id)
+        assert result["result"]["answer"] == "A test question"
+    finally:
+        jobs.close()
+
+    restarted = AnswerJobs(":memory:", answer)
+    try:
+        assert restarted.poll(job_id) == {"status": "not_found"}
+    finally:
+        restarted.close()

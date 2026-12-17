@@ -58,7 +58,15 @@ def private_token(path):
     return token
 
 
-def wait_ready(process, url, *, token=None, deadline=120):
+def engine_ready(body):
+    return isinstance(body, dict) and body.get("status") == "ready"
+
+
+def workspace_ready(body):
+    return isinstance(body, dict) and engine_ready(body.get("runtime"))
+
+
+def wait_ready(process, url, *, token=None, deadline=120, check=None):
     end = time.monotonic() + deadline
     while time.monotonic() < end:
         if process.poll() is not None:
@@ -66,7 +74,7 @@ def wait_ready(process, url, *, token=None, deadline=120):
         try:
             headers = {"Authorization": "Bearer " + token} if token else {}
             response = requests.get(url, headers=headers, timeout=3)
-            if response.ok:
+            if response.ok and (check is None or check(response.json())):
                 return
         except requests.RequestException:
             pass
@@ -81,7 +89,9 @@ def start(args):
     ensure_ports_free((11434, 11435, 8000, args.web_port, *([args.gradio_port] if args.gradio_port else [])))
     state = ROOT / "output/nov17"
     state.mkdir(parents=True, exist_ok=True)
-    token = private_token(state / "local-service.json")
+    windows = os.name == "nt"
+    # Windows does not implement the POSIX owner-only file modes used by this launcher.
+    token = secrets.token_urlsafe(48) if windows else private_token(state / "local-service.json")
     ollama, llama, models, gguf, audit, cache = paths
     children = []
 
@@ -89,7 +99,8 @@ def start(args):
         with (state / f"{name}.log").open("ab") as log:
             child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                      stdout=log, stderr=subprocess.STDOUT,
-                                     start_new_session=True, close_fds=True)
+                                     start_new_session=not windows, close_fds=True,
+                                     creationflags=subprocess.CREATE_NO_WINDOW if windows else 0)
         children.append(child)
         return child
 
@@ -106,12 +117,13 @@ def start(args):
         process = launch("api", [sys.executable, "scripts/serve_web_api.py", *(["--workspace-corpus", args.workspace_corpus] if args.workspace_corpus else ["--source-audit", str(audit)]),
                          "--model-cache", str(cache), "--tokenizer-url", "http://127.0.0.1:11435",
                          "--gguf", str(gguf), "--gguf-sha256", GGUF_SHA256,
+                         *(["--job-store", ":memory:"] if windows else []),
                          *(["--gradio-port", str(args.gradio_port)] if args.gradio_port else [])], env)
-        wait_ready(process, "http://127.0.0.1:8000/health", token=token)
+        wait_ready(process, "http://127.0.0.1:8000/health", token=token, check=engine_ready)
         env = dict(os.environ, FINRAG_BACKEND_URL="http://127.0.0.1:8000", FINRAG_BACKEND_TOKEN=token,
                    FINRAG_WEB_PORT=str(args.web_port), FINRAG_BACKEND_TIMEOUT_MS="240000")
         process = launch("web", [args.node, "--env-file-if-exists=.env", "dev.mjs"], env, ROOT / "web")
-        wait_ready(process, f"http://127.0.0.1:{args.web_port}/api/health")
+        wait_ready(process, f"http://127.0.0.1:{args.web_port}/api/health", check=workspace_ready)
         # This process manifest contains no secret and does not license killing a reused PID.
         (state / "local-processes.json").write_text(json.dumps({"pids": [p.pid for p in children],
              "scope": "loopback development only; final_experiment_ready false"}, indent=2) + "\n")
@@ -150,12 +162,14 @@ def main():
             response = requests.get(f"http://127.0.0.1:{args.web_port}/api/health", timeout=8)
             response.raise_for_status()
             health = response.json()
-            if not isinstance(health.get("runtime"), dict):
+            if not isinstance(health, dict) or not isinstance(health.get("runtime"), dict):
                 raise ValueError("Invalid workspace health")
-            print(f"Local workspace: http://127.0.0.1:{args.web_port}/")
-            print(json.dumps(health, indent=2))
         except (requests.RequestException, ValueError):
             parser.exit(2, "The local workspace is unavailable. Start it using this script without --status.\n")
+        print(f"Local workspace: http://127.0.0.1:{args.web_port}/")
+        print(json.dumps(health, indent=2), flush=True)
+        if not workspace_ready(health):
+            parser.exit(2, "The web server is reachable, but the financial engine is unavailable.\n")
         return
     start(args)
 

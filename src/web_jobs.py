@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 
@@ -22,17 +23,23 @@ def failed(message):
 
 class AnswerJobs:
     def __init__(self, path, answer, *, max_pending=2, ttl=900, clock=time.time):
-        self.path, self.answer, self.clock = Path(path), answer, clock
         if max_pending < 1 or ttl < 1:
             raise ValueError("Positive queue bounds are required")
+        self.path = None if os.fspath(path) == ":memory:" else Path(path)
+        self.answer, self.clock = answer, clock
         self.max_pending, self.ttl = max_pending, ttl
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        if self.path.is_symlink() or (self.path.exists() and
-                (not self.path.is_file() or self.path.stat().st_mode & 0o077)):
-            raise ValueError("Job state must be an owner-only regular file")
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600) if not self.path.exists() else None
-        if fd is not None:
-            os.close(fd)
+        self.memory = None
+        if self.path is None:
+            self.memory = sqlite3.connect(":memory:", check_same_thread=False)
+            self.memory_lock = threading.Lock()
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            if self.path.is_symlink() or (self.path.exists() and
+                    (not self.path.is_file() or self.path.stat().st_mode & 0o077)):
+                raise ValueError("Job state must be an owner-only regular file")
+            if not self.path.exists():
+                fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                os.close(fd)
         self.lock = threading.Lock()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="finrag-answer")
         with self.connect() as db:
@@ -41,8 +48,14 @@ class AnswerJobs:
                        (json.dumps(failed("The backend restarted before completion. Submit the question again.")),))
             db.execute("DELETE FROM jobs WHERE created < ?", (self.clock() - self.ttl,))
 
+    @contextmanager
     def connect(self):
-        return sqlite3.connect(self.path, timeout=5)
+        if self.memory is not None:
+            with self.memory_lock, self.memory:
+                yield self.memory
+        else:
+            with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+                yield db
 
     def submit(self, payload):
         # The HTTP boundary validates the query; never persist unbounded bodies.
@@ -95,3 +108,6 @@ class AnswerJobs:
 
     def close(self):
         self.pool.shutdown(wait=True)
+        if self.memory is not None:
+            with self.memory_lock:
+                self.memory.close()

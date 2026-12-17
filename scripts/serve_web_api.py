@@ -32,8 +32,8 @@ def main():
     parser.add_argument("--gguf-sha256", help="Expected SHA-256 of the installed generator GGUF")
     parser.add_argument("--model-cache", type=Path)
     parser.add_argument("--gradio-port", type=int, help="Also serve the required Gradio UI on loopback using this same engine")
-    parser.add_argument("--job-store", type=Path, default=ROOT / "output/web-jobs.sqlite3",
-                        help="Private single-process job state; unfinished jobs fail on restart")
+    parser.add_argument("--job-store", default=ROOT / "output/web-jobs.sqlite3",
+                        help="Private single-process job state, or :memory: to discard it on restart")
     args = parser.parse_args()
     token = os.environ.get("FINRAG_API_TOKEN", "")
     if len(token) < 32:

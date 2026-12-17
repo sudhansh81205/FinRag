@@ -63,8 +63,9 @@ web/.env configures the gateway (server-only settings):
 Node loads this ignored file explicitly. Do not paste values into chat, screenshots,
 Git, reports, a professor's shared deck or the demonstration JSON export.
 
-The launcher securely creates/reuses output/nov17/local-service.json with owner-only
-permissions. This holds the local API credential. Keep it private. Vercel needs the
+On macOS/Linux the launcher creates/reuses output/nov17/local-service.json with
+owner-only permissions. On Windows the loopback launcher keeps the API credential
+and answer jobs in memory and recreates them on restart. Keep the credential private. Vercel needs the
 same backend credential and approved HTTPS backend origin as server environment
 settings. Do not expose raw Ollama or tokenizer services publicly.
 
